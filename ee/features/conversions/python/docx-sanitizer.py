@@ -39,9 +39,20 @@ log = logging.getLogger("docx-sanitizer")
 W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 
 
+_RTL_TAG_RE = re.compile(r'<w:(?:rtl|bidi)\b([^>]*)/?>')
+_VAL_OFF_RE = re.compile(r'w:val\s*=\s*["\'](?:0|false)["\']', re.IGNORECASE)
+
+
 def has_rtl_content(doc_content: str) -> bool:
-    """Check whether document.xml contains RTL / complex-script markers."""
-    return '<w:rtl/>' in doc_content or '<w:bidi/>' in doc_content
+    """Check whether document.xml contains RTL / complex-script markers.
+
+    Handles self-closing tags with or without attributes, explicit
+    w:val="1"/"true" (RTL on), and filters out w:val="0"/"false" (RTL off).
+    """
+    for m in _RTL_TAG_RE.finditer(doc_content):
+        if not _VAL_OFF_RE.search(m.group(1)):
+            return True
+    return False
 
 
 def downgrade_compat_mode(content: str) -> tuple:
