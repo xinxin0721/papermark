@@ -3,16 +3,21 @@
 # Default values
 NAME=""
 USER=""
+SHADOW_DATABASE_URL=""
 
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
-    case $1 in
+    case "$1" in
         --name)
             NAME="$2"
             shift 2
             ;;
         --user)
             USER="$2"
+            shift 2
+            ;;
+        --shadow-database-url)
+            SHADOW_DATABASE_URL="$2"
             shift 2
             ;;
         *)
@@ -25,15 +30,35 @@ done
 # Validate required parameters
 if [ -z "$NAME" ]; then
     echo "Please provide a migration name"
-    echo "Usage: ./add-migration.sh --name <migration_name> --user <database_user>"
+    echo "Usage: ./add-migration.sh --name <migration_name> [--shadow-database-url <url> | --user <database_user>]"
     exit 1
 fi
 
-if [ -z "$USER" ]; then
-    echo "Please provide a database user"
-    echo "Usage: ./add-migration.sh --name <migration_name> --user <database_user>"
+# Resolve shadow database URL with priority:
+#   1. --shadow-database-url <url>  (explicit CLI argument)
+#   2. POSTGRES_PRISMA_SHADOW_URL   (environment variable)
+#   3. postgresql://<user>@localhost:5432/papermark-shadow-db  (legacy --user fallback)
+SHADOW_URL_SOURCE=""
+if [ -n "$SHADOW_DATABASE_URL" ]; then
+    SHADOW_URL_SOURCE="cli"
+elif [ -n "${POSTGRES_PRISMA_SHADOW_URL:-}" ]; then
+    SHADOW_DATABASE_URL="$POSTGRES_PRISMA_SHADOW_URL"
+    SHADOW_URL_SOURCE="env"
+elif [ -n "$USER" ]; then
+    SHADOW_DATABASE_URL="postgresql://${USER}@localhost:5432/papermark-shadow-db"
+    SHADOW_URL_SOURCE="user-fallback"
+else
+    echo "Please provide a shadow database URL or database user"
+    echo "Usage: ./add-migration.sh --name <migration_name> [--shadow-database-url <url> | --user <database_user>]"
     exit 1
 fi
+
+# Mask credentials in URL for safe logging: replace user:pass@ with ***@
+mask_url() {
+    echo "$1" | sed -E 's#://[^@]+@#://***@#'
+}
+
+echo "Using shadow database URL from: ${SHADOW_URL_SOURCE} ($(mask_url "$SHADOW_DATABASE_URL"))"
 
 # Get current date in YYYYMMDD000000 format (midnight of current day)
 date=$(date +%Y%m%d)000000
@@ -51,7 +76,7 @@ mkdir -p "prisma/migrations/${migration_name}" || {
 npx prisma migrate diff \
     --from-migrations prisma/migrations \
     --to-schema-datasource prisma/schema \
-    --shadow-database-url "postgresql://${USER}@localhost:5432/papermark-shadow-db" \
+    --shadow-database-url "$SHADOW_DATABASE_URL" \
     --script > "prisma/migrations/${migration_name}/migration.sql" || {
     echo "Failed to generate migration"
     exit 1
