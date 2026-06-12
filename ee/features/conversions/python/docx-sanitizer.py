@@ -176,22 +176,130 @@ def strip_numpages_fields_in_hf(tmp_dir: str) -> int:
     return count
 
 
+def _register_xml_namespaces():
+    """Register common OOXML namespace prefixes so ET.tostring preserves them."""
+    for prefix, uri in [
+        ('w',   W_NS),
+        ('r',   'http://schemas.openxmlformats.org/officeDocument/2006/relationships'),
+        ('wp',  'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'),
+        ('a',   'http://schemas.openxmlformats.org/drawingml/2006/main'),
+        ('mc',  'http://schemas.openxmlformats.org/markup-compatibility/2006'),
+        ('wps', 'http://schemas.microsoft.com/office/word/2010/wordprocessingShape'),
+        ('wpc', 'http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas'),
+        ('m',   'http://schemas.openxmlformats.org/officeDocument/2006/math'),
+        ('o',   'urn:schemas-microsoft-com:office:office'),
+        ('v',   'urn:schemas-microsoft-com:vml'),
+    ]:
+        try:
+            ET.register_namespace(prefix, uri)
+        except ValueError:
+            pass
+
+
 def unwrap_sdt(content: str) -> tuple:
-    """Replace <w:sdt>...<w:sdtContent>X</w:sdtContent></w:sdt> with X."""
+    """Remove <w:sdt> wrappers via XML tree traversal, preserving inner content.
+
+    Uses ElementTree parsing instead of regex so it handles:
+    - Attributes on <w:sdt>, <w:sdtPr>, <w:sdtContent>
+    - Whitespace / newlines between tags
+    - Nested SDT blocks (processed bottom-up)
+
+    The children of each <w:sdtContent> are spliced back into the parent at the
+    position originally occupied by the <w:sdt> element, in their original order.
+
+    If the XML cannot be parsed at all, the original *content* is returned
+    unchanged and a warning is logged — content is never silently dropped.
+    """
+    if 'w:sdt' not in content and '<w:sdt' not in content:
+        return content, 0
+
+    _register_xml_namespaces()
+
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError as exc:
+        log.warning("SDT unwrap: XML parse failed (%s), returning original content", exc)
+        return content, 0
+
+    sdt_tag = f'{{{W_NS}}}sdt'
+    content_tag = f'{{{W_NS}}}sdtContent'
+    p_tag = f'{{{W_NS}}}p'
+
     count = 0
-    while '<w:sdt>' in content:
-        old = content
-        content = re.sub(
-            r'<w:sdt><w:sdtPr>.*?</w:sdtPr><w:sdtContent>(.*?)</w:sdtContent></w:sdt>',
-            r'\1',
-            content,
-            count=1,
-            flags=re.DOTALL,
-        )
-        if content == old:
-            break
-        count += 1
-    return content, count
+
+    def _process(parent):
+        """Recursively unwrap w:sdt elements (children-first / bottom-up)."""
+        nonlocal count
+        for child in list(parent):
+            _process(child)
+            if child.tag != sdt_tag:
+                continue
+            try:
+                sdt_content = child.find(content_tag)
+                pos = list(parent).index(child)
+
+                if sdt_content is not None and len(sdt_content) > 0:
+                    children = list(sdt_content)
+                    # Preserve tail text after </w:sdt>
+                    if child.tail:
+                        if children:
+                            children[-1].tail = (children[-1].tail or '') + child.tail
+                        else:
+                            # No children — attach tail to previous sibling
+                            prev = list(parent)[pos - 1] if pos > 0 else None
+                            if prev is not None:
+                                prev.tail = (prev.tail or '') + child.tail
+                    for i, sub in enumerate(children):
+                        parent.insert(pos + i, sub)
+                    parent.remove(child)
+                elif sdt_content is not None and sdt_content.text:
+                    # sdtContent has text but no child elements — wrap in <w:p>
+                    p = ET.Element(p_tag)
+                    p.text = sdt_content.text
+                    if child.tail:
+                        p.tail = child.tail
+                    parent.insert(pos, p)
+                    parent.remove(child)
+                else:
+                    # Empty sdtContent or missing — just remove the sdt block
+                    if child.tail:
+                        prev = list(parent)[pos - 1] if pos > 0 else None
+                        if prev is not None:
+                            prev.tail = (prev.tail or '') + child.tail
+                    parent.remove(child)
+
+                count += 1
+            except Exception as exc:
+                log.warning("SDT unwrap: failed to process one <w:sdt> block (%s), keeping it", exc)
+
+    # Edge case: root itself is w:sdt (unlikely in real DOCX)
+    if root.tag == sdt_tag:
+        sdt_content = root.find(content_tag)
+        if sdt_content is not None and len(sdt_content) > 0:
+            children = list(sdt_content)
+            new_root = children[0]
+            for sub in children[1:]:
+                new_root.append(sub)
+            try:
+                result = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                          + ET.tostring(new_root, encoding='unicode'))
+                return result, 1
+            except Exception:
+                return content, 0
+        return content, 0
+
+    _process(root)
+
+    if count == 0:
+        return content, 0
+
+    try:
+        result = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                  + ET.tostring(root, encoding='unicode'))
+        return result, count
+    except Exception as exc:
+        log.warning("SDT unwrap: serialization failed (%s), returning original content", exc)
+        return content, 0
 
 
 def repackage_docx(tmp_dir: str, output_path: str):
