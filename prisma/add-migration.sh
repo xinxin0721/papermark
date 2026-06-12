@@ -3,6 +3,7 @@
 # Default values
 NAME=""
 USER=""
+CREATE_ONLY=false
 
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
@@ -14,6 +15,10 @@ while [[ $# -gt 0 ]]; do
         --user)
             USER="$2"
             shift 2
+            ;;
+        --create-only)
+            CREATE_ONLY=true
+            shift
             ;;
         *)
             echo "Unknown parameter: $1"
@@ -54,16 +59,28 @@ npx prisma migrate diff \
     --shadow-database-url "postgresql://${USER}@localhost:5432/papermark-shadow-db" \
     --script > "prisma/migrations/${migration_name}/migration.sql" || {
     echo "Failed to generate migration"
+    rm -rf "prisma/migrations/${migration_name}"
     exit 1
 }
 
-# Apply migration
-npx prisma migrate resolve --applied "${migration_name}" || {
-    echo "Failed to apply migration"
+# Check if generated SQL is empty or only whitespace
+if [ ! -s "prisma/migrations/${migration_name}/migration.sql" ] || \
+   ! grep -q '[^[:space:]]' "prisma/migrations/${migration_name}/migration.sql"; then
+    echo "Generated migration SQL is empty, removing migration directory"
+    rm -rf "prisma/migrations/${migration_name}"
     exit 1
-}
+fi
 
-echo "Migration ${migration_name} created and applied successfully"
+# Apply migration (unless --create-only)
+if [ "$CREATE_ONLY" = false ]; then
+    npx prisma migrate resolve --applied "${migration_name}" || {
+        echo "Failed to apply migration"
+        exit 1
+    }
+    echo "Migration ${migration_name} created and applied successfully"
+else
+    echo "Migration ${migration_name} created (not applied)"
+fi
 
 
 
