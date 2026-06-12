@@ -3,6 +3,7 @@
 # Default values
 NAME=""
 USER=""
+CREATE_ONLY=false
 
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
@@ -15,6 +16,10 @@ while [[ $# -gt 0 ]]; do
             USER="$2"
             shift 2
             ;;
+        --create-only)
+            CREATE_ONLY=true
+            shift
+            ;;
         *)
             echo "Unknown parameter: $1"
             exit 1
@@ -25,13 +30,13 @@ done
 # Validate required parameters
 if [ -z "$NAME" ]; then
     echo "Please provide a migration name"
-    echo "Usage: ./add-migration.sh --name <migration_name> --user <database_user>"
+    echo "Usage: ./add-migration.sh --name <migration_name> --user <database_user> [--create-only]"
     exit 1
 fi
 
 if [ -z "$USER" ]; then
     echo "Please provide a database user"
-    echo "Usage: ./add-migration.sh --name <migration_name> --user <database_user>"
+    echo "Usage: ./add-migration.sh --name <migration_name> --user <database_user> [--create-only]"
     exit 1
 fi
 
@@ -54,16 +59,24 @@ npx prisma migrate diff \
     --shadow-database-url "postgresql://${USER}@localhost:5432/papermark-shadow-db" \
     --script > "prisma/migrations/${migration_name}/migration.sql" || {
     echo "Failed to generate migration"
+    rm -rf "prisma/migrations/${migration_name}"
     exit 1
 }
 
-# Apply migration
-npx prisma migrate resolve --applied "${migration_name}" || {
-    echo "Failed to apply migration"
+# Check for empty migration
+if ! grep -q '[^[:space:]]' "prisma/migrations/${migration_name}/migration.sql"; then
+    echo "Migration SQL is empty, removing migration directory"
+    rm -rf "prisma/migrations/${migration_name}"
     exit 1
-}
+fi
 
-echo "Migration ${migration_name} created and applied successfully"
-
-
-
+if [ "$CREATE_ONLY" = true ]; then
+    echo "Migration ${migration_name} created (not applied)"
+else
+    # Apply migration
+    npx prisma migrate resolve --applied "${migration_name}" || {
+        echo "Failed to apply migration"
+        exit 1
+    }
+    echo "Migration ${migration_name} created and applied successfully"
+fi
