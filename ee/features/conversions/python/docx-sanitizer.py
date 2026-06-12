@@ -39,9 +39,28 @@ log = logging.getLogger("docx-sanitizer")
 W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 
 
+# Matches <w:rtl…/> or <w:bidi…/> (self-closing) and <w:rtl>…</w:rtl> / <w:bidi>…</w:bidi>
+# (paired).  The negative lookahead rejects tags whose first w:val is "0" or "false",
+# so bare tags and w:val="1"/"true" count as RTL while w:val="0"/"false" do not.
+_RTL_TAG_RE = re.compile(
+    r'<w:(?:rtl|bidi)\b'
+    r'(?![^>]*?\bw:val\s*=\s*"(?:0|false)")'
+    r'[^>]*(?:/>|>.*?</w:(?:rtl|bidi)>)',
+    re.DOTALL,
+)
+
+
 def has_rtl_content(doc_content: str) -> bool:
-    """Check whether document.xml contains RTL / complex-script markers."""
-    return '<w:rtl/>' in doc_content or '<w:bidi/>' in doc_content
+    """Check whether document.xml contains RTL / complex-script markers.
+
+    Recognises all common forms emitted by Microsoft Word:
+      - bare self-closing:  ``<w:rtl/>``  ``<w:bidi/>``
+      - with attributes:    ``<w:rtl w:val="1"/>``  ``<w:bidi w:val="true" />``
+      - paired tags:        ``<w:rtl></w:rtl>``
+    Tags with ``w:val="0"`` or ``w:val="false"`` are treated as *disabled*
+    and do **not** count as RTL content.
+    """
+    return bool(_RTL_TAG_RE.search(doc_content))
 
 
 def downgrade_compat_mode(content: str) -> tuple:
