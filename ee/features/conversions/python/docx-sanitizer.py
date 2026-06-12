@@ -27,6 +27,7 @@ If output is omitted, the input file is overwritten in place.
 import sys
 import os
 import re
+import json
 import logging
 import zipfile
 import tempfile
@@ -316,6 +317,83 @@ def check_rtl(input_path: str) -> bool:
         return False
 
 
+_HF_NAME_RE = re.compile(r'^word/(?:header|footer)[^/]*\.xml$')
+
+
+def dry_run_docx(input_path: str, mode: str = 'all') -> dict | None:
+    """Check what sanitize_docx would change without writing anything.
+
+    Returns a dict with change indicators, or *None* on fatal error
+    (corrupt ZIP, missing word/document.xml, etc.).
+    """
+    try:
+        with zipfile.ZipFile(input_path, 'r') as z:
+            names = z.namelist()
+
+            if 'word/document.xml' not in names:
+                log.error("No word/document.xml found")
+                return None
+
+            doc_content = z.read('word/document.xml').decode('utf-8')
+
+            result = {
+                'would_modify': False,
+                'rtl_detected': False,
+                'compat_downgraded': False,
+                'glossary_removed': False,
+                'numpages_fields_stripped': 0,
+                'sdt_blocks_unwrapped': 0,
+            }
+
+            # --- RTL compat fixes ---
+            if mode in ('rtl', 'all'):
+                if any(n.startswith('word/glossary/') for n in names):
+                    result['glossary_removed'] = True
+
+                if has_rtl_content(doc_content):
+                    result['rtl_detected'] = True
+                    if 'word/settings.xml' in names:
+                        settings_content = z.read('word/settings.xml').decode('utf-8')
+                        _, changed = downgrade_compat_mode(settings_content)
+                        if changed:
+                            result['compat_downgraded'] = True
+
+            # --- Header/footer NUMPAGES field check ---
+            if mode == 'all':
+                nf_count = 0
+                for name in names:
+                    if not _HF_NAME_RE.match(name):
+                        continue
+                    raw = z.read(name).decode('utf-8')
+                    if not NUMPAGES_FIELD_RE.search(raw):
+                        continue
+                    root = ET.fromstring(raw)
+                    for p_elem in root.iter(f'{{{W_NS}}}p'):
+                        for instr in p_elem.iter(f'{{{W_NS}}}instrText'):
+                            if instr.text and _NUMPAGES_TEXT_RE.search(instr.text):
+                                nf_count += 1
+                                break
+                result['numpages_fields_stripped'] = nf_count
+
+            # --- SDT unwrap ---
+            if mode in ('sdt', 'all'):
+                _, sdt_count = unwrap_sdt(doc_content)
+                result['sdt_blocks_unwrapped'] = sdt_count
+
+            result['would_modify'] = (
+                result['glossary_removed']
+                or result['compat_downgraded']
+                or result['numpages_fields_stripped'] > 0
+                or result['sdt_blocks_unwrapped'] > 0
+            )
+
+            return result
+
+    except Exception as e:
+        log.exception("Error in dry-run: %s", e)
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="DOCX sanitizer for LibreOffice conversion issues")
@@ -329,6 +407,9 @@ def main():
     parser.add_argument("--check-rtl", action="store_true",
                         help="Check if document has RTL content and exit. "
                              "Prints 'true' or 'false' to stdout.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Check what would be changed without writing any output. "
+                             "Prints a JSON line to stdout.")
     args = parser.parse_args()
 
     level = logging.WARNING
@@ -345,6 +426,13 @@ def main():
 
     if args.check_rtl:
         print("true" if check_rtl(args.input) else "false")
+        sys.exit(0)
+
+    if args.dry_run:
+        result = dry_run_docx(args.input, mode=args.mode)
+        if result is None:
+            sys.exit(1)
+        print(json.dumps(result))
         sys.exit(0)
 
     output = args.output or args.input
