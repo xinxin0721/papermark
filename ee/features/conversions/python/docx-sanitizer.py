@@ -176,22 +176,71 @@ def strip_numpages_fields_in_hf(tmp_dir: str) -> int:
     return count
 
 
-def unwrap_sdt(content: str) -> tuple:
-    """Replace <w:sdt>...<w:sdtContent>X</w:sdtContent></w:sdt> with X."""
+def _unwrap_sdt_in_element(parent) -> int:
+    """Recursively unwrap w:sdt elements within *parent*, preserving child order."""
+    sdt_tag = f'{{{W_NS}}}sdt'
+    sdt_content_tag = f'{{{W_NS}}}sdtContent'
     count = 0
-    while '<w:sdt>' in content:
-        old = content
-        content = re.sub(
-            r'<w:sdt><w:sdtPr>.*?</w:sdtPr><w:sdtContent>(.*?)</w:sdtContent></w:sdt>',
-            r'\1',
-            content,
-            count=1,
-            flags=re.DOTALL,
-        )
-        if content == old:
-            break
-        count += 1
-    return content, count
+    i = 0
+    while i < len(parent):
+        child = parent[i]
+        if child.tag == sdt_tag:
+            sdt_content = child.find(sdt_content_tag)
+            if sdt_content is not None:
+                sdt_tail = child.tail
+                children = list(sdt_content)
+                parent.remove(child)
+                if children:
+                    for j, sub in enumerate(children):
+                        parent.insert(i + j, sub)
+                    # Last inserted child inherits the sdt element's tail
+                    last = children[-1]
+                    last.tail = (last.tail or '') + (sdt_tail or '')
+                    count += 1
+                    # Do NOT advance i — re-process inserted nodes (may contain nested sdt)
+                else:
+                    # Empty sdtContent — preserve tail text
+                    if sdt_tail:
+                        if i > 0:
+                            prev = parent[i - 1]
+                            prev.tail = (prev.tail or '') + sdt_tail
+                        else:
+                            parent.text = (parent.text or '') + sdt_tail
+                    count += 1
+                    # i stays: element was removed, next element slides into position
+            else:
+                log.warning("Found <w:sdt> without <w:sdtContent> child, skipping")
+                i += 1
+        else:
+            count += _unwrap_sdt_in_element(child)
+            i += 1
+    return count
+
+
+def unwrap_sdt(doc_path: str) -> int:
+    """Unwrap <w:sdt> blocks using XML tree traversal.
+
+    Replaces each <w:sdt> with the children of its <w:sdtContent>,
+    preserving node order.  Handles attributes on sdt/sdtContent tags
+    and whitespace between elements.
+
+    Returns the number of unwrapped blocks.  On XML parse failure the
+    file is left untouched and a warning is logged.
+    """
+    try:
+        _register_all_namespaces(doc_path)
+        tree = ET.parse(doc_path)
+    except ET.ParseError as e:
+        log.warning("Failed to parse XML for SDT unwrap, leaving file unchanged: %s", e)
+        return 0
+
+    root = tree.getroot()
+    count = _unwrap_sdt_in_element(root)
+
+    if count > 0:
+        tree.write(doc_path, xml_declaration=True, encoding='UTF-8')
+
+    return count
 
 
 def repackage_docx(tmp_dir: str, output_path: str):
@@ -245,8 +294,6 @@ def sanitize_docx(input_path: str, output_path: str, mode: str = 'all') -> bool:
             with open(doc_path, 'r', encoding='utf-8') as f:
                 doc_content = f.read()
 
-            doc_modified = False
-
             # --- RTL compat fixes (glossary removal + compat mode downgrade) ---
             if mode in ('rtl', 'all'):
                 remove_glossary(tmp)
@@ -280,18 +327,11 @@ def sanitize_docx(input_path: str, output_path: str, mode: str = 'all') -> bool:
 
             # --- SDT unwrap ---
             if mode in ('sdt', 'all'):
-                new_content, sdt_count = unwrap_sdt(doc_content)
+                sdt_count = unwrap_sdt(doc_path)
                 if sdt_count:
-                    log.info("Unwrapped %d <w:sdt> block(s) (removed %d bytes)",
-                             sdt_count, len(doc_content) - len(new_content))
-                    doc_content = new_content
-                    doc_modified = True
+                    log.info("Unwrapped %d <w:sdt> block(s)", sdt_count)
                 else:
                     log.info("No <w:sdt> blocks found")
-
-            if doc_modified:
-                with open(doc_path, 'w', encoding='utf-8') as f:
-                    f.write(doc_content)
 
             repackage_docx(tmp, output_path)
 
