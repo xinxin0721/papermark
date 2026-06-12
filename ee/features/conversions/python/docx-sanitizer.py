@@ -27,6 +27,7 @@ If output is omitted, the input file is overwritten in place.
 import sys
 import os
 import re
+import json
 import logging
 import zipfile
 import tempfile
@@ -304,6 +305,77 @@ def sanitize_docx(input_path: str, output_path: str, mode: str = 'all') -> bool:
         return False
 
 
+def dry_run_docx(input_path: str, mode: str = 'all') -> dict:
+    """Run all checks without writing any output. Returns stats dict.
+
+    Raises zipfile.BadZipFile for invalid archives and
+    FileNotFoundError when word/document.xml is missing.
+    """
+    stats = {
+        'would_modify': False,
+        'rtl_detected': False,
+        'compat_downgraded': False,
+        'glossary_removed': False,
+        'numpages_fields_stripped': 0,
+        'sdt_blocks_unwrapped': 0,
+    }
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with zipfile.ZipFile(input_path, 'r') as z:
+            tmp_abs = os.path.abspath(tmp)
+            for info in z.infolist():
+                target_path = os.path.abspath(os.path.join(tmp, info.filename))
+                if not target_path.startswith(tmp_abs + os.sep):
+                    raise ValueError(f"Unsafe ZIP entry path: {info.filename}")
+                if info.is_dir():
+                    continue
+                parent_dir = os.path.dirname(target_path)
+                if parent_dir:
+                    os.makedirs(parent_dir, exist_ok=True)
+                with z.open(info) as src, open(target_path, 'wb') as dst:
+                    shutil.copyfileobj(src, dst)
+
+        doc_path = os.path.join(tmp, 'word', 'document.xml')
+        if not os.path.exists(doc_path):
+            raise FileNotFoundError("word/document.xml not found in archive")
+
+        with open(doc_path, 'r', encoding='utf-8') as f:
+            doc_content = f.read()
+
+        # --- RTL compat fixes ---
+        if mode in ('rtl', 'all'):
+            glossary_dir = os.path.join(tmp, 'word', 'glossary')
+            if os.path.isdir(glossary_dir):
+                stats['glossary_removed'] = True
+
+            rtl = has_rtl_content(doc_content)
+            stats['rtl_detected'] = rtl
+            if rtl:
+                settings_path = os.path.join(tmp, 'word', 'settings.xml')
+                if os.path.exists(settings_path):
+                    with open(settings_path, 'r', encoding='utf-8') as f:
+                        settings_content = f.read()
+                    _, changed = downgrade_compat_mode(settings_content)
+                    stats['compat_downgraded'] = changed
+
+        # --- Header/footer NUMPAGES field fix ---
+        if mode == 'all':
+            stats['numpages_fields_stripped'] = strip_numpages_fields_in_hf(tmp)
+
+        # --- SDT unwrap ---
+        if mode in ('sdt', 'all'):
+            _, sdt_count = unwrap_sdt(doc_content)
+            stats['sdt_blocks_unwrapped'] = sdt_count
+
+    stats['would_modify'] = (
+        stats['compat_downgraded']
+        or stats['glossary_removed']
+        or stats['numpages_fields_stripped'] > 0
+        or stats['sdt_blocks_unwrapped'] > 0
+    )
+    return stats
+
+
 def check_rtl(input_path: str) -> bool:
     """Open DOCX, read document.xml, return whether RTL content is present."""
     try:
@@ -329,6 +401,9 @@ def main():
     parser.add_argument("--check-rtl", action="store_true",
                         help="Check if document has RTL content and exit. "
                              "Prints 'true' or 'false' to stdout.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Run all checks without writing output. "
+                             "Prints a JSON stats line to stdout.")
     args = parser.parse_args()
 
     level = logging.WARNING
@@ -345,6 +420,15 @@ def main():
 
     if args.check_rtl:
         print("true" if check_rtl(args.input) else "false")
+        sys.exit(0)
+
+    if args.dry_run:
+        try:
+            stats = dry_run_docx(args.input, mode=args.mode)
+        except (zipfile.BadZipFile, FileNotFoundError, ValueError) as e:
+            log.error("dry-run failed: %s", e)
+            sys.exit(1)
+        print(json.dumps(stats))
         sys.exit(0)
 
     output = args.output or args.input
